@@ -405,7 +405,8 @@ static void usbU3GuardianThread(void *, wait_result_t)
     }
 
     for (;;) {
-        bool anyConnectedOrResuming = false;
+        bool anyConnected = false;
+        bool anyResuming = false;
         for (uint32_t i = 0; i < 3u; i++) {
             volatile uint32_t *base = bases[i];
             if (!base || capLens[i] < 0x20u) continue;
@@ -421,8 +422,10 @@ static void usbU3GuardianThread(void *, wait_result_t)
             // Port 1 (USB2): handle 2-phase Resume (PLS=15 -> 20ms -> PLS=0)
             uint32_t p1Off = capLens[i] + 0x400u;
             uint32_t p1 = mmioRead32(base, p1Off);
-            if ((p1 & 1u) != 0u || usb2ResumeCountdown[i] > 0u)
-                anyConnectedOrResuming = true;
+            if ((p1 & 1u) != 0u)
+                anyConnected = true;
+            if (usb2ResumeCountdown[i] > 0u)
+                anyResuming = true;
             uint32_t p1Pls = (p1 >> 5) & 0xfu;
             if (usb2ResumeCountdown[i] > 0) {
                 if (--usb2ResumeCountdown[i] == 0) {
@@ -440,6 +443,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
                 uint32_t wr15 = (p1 & 0x0E000200u) | (1u << 16) | (15u << 5); // LWS=1, PLS=15 (Resume)
                 mmioWrite32(base, p1Off, wr15);
                 usb2ResumeCountdown[i] = 4u; // 4 * 5ms = 20ms USB2 resume signaling
+                anyResuming = true;
                 if (wakeLogs < 24u) {
                     wakeLogs++;
                     IOLog("[x1e-usb] U3-WAKE %s port[1](USB2) PLS=3 -> Resume(15)\n", kControllers[i].name);
@@ -450,7 +454,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
             uint32_t p2Off = capLens[i] + 0x410u;
             uint32_t p2 = mmioRead32(base, p2Off);
             if ((p2 & 1u) != 0u)
-                anyConnectedOrResuming = true;
+                anyConnected = true;
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
             if (hasP0Pair && kControllers[i].busNum == 2u)
                 p0Root::p0Idle(p1 == 0x0e0002a0u && p2 == 0x0e0002a0u);
@@ -466,9 +470,9 @@ static void usbU3GuardianThread(void *, wait_result_t)
             }
         }
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
-        IOSleep(anyConnectedOrResuming ? 5 : (hasP0Pair ? 10 : 50));
+        IOSleep(anyResuming ? 5 : (anyConnected ? 50 : (hasP0Pair ? 25 : 100)));
 #else
-        IOSleep(anyConnectedOrResuming ? 5 : 50);
+        IOSleep(anyResuming ? 5 : (anyConnected ? 50 : 100));
 #endif
     }
 }
