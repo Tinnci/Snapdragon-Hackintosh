@@ -172,6 +172,48 @@ def parse_x1e_batt(line: str) -> dict:
     return res
 
 
+
+
+def parse_psci_idle(line: str) -> dict:
+    if not line:
+        return {}
+    res = {"raw": line}
+    for k in ("mode", "ready", "osi", "tripped", "last_rc"):
+        m = re.search(rf"\b{k}=(-?\d+)", line)
+        if m:
+            res[k] = int(m.group(1))
+    m = re.search(
+        r"tot\(psci=(\d+)/(\d+)ms\s+clst=(\d+)/(\d+)ms/den=(\d+)"
+        r"(?:\s+dom=(\d+)/(\d+)ms/den=(\d+))?\s+wfi=(\d+)/(\d+)ms"
+        r"\s+skip=(\d+)\s+err=(\d+)",
+        line,
+    )
+    if m:
+        res["psci_n"] = int(m.group(1))
+        res["psci_ms"] = int(m.group(2))
+        res["clst_n"] = int(m.group(3))
+        res["clst_ms"] = int(m.group(4))
+        res["clst_den"] = int(m.group(5))
+        res["dom_n"] = int(m.group(6) or 0)
+        res["dom_ms"] = int(m.group(7) or 0)
+        res["dom_den"] = int(m.group(8) or 0)
+        res["wfi_n"] = int(m.group(9))
+        res["wfi_ms"] = int(m.group(10))
+        res["skip"] = int(m.group(11))
+        res["err"] = int(m.group(12))
+    return res
+
+
+def parse_soc_sleep_stats(line: str) -> dict:
+    if not line:
+        return {}
+    out = {}
+    for k in ("aosd", "cxsd", "ddr", "apss", "adsp", "cdsp", "wpss", "modem"):
+        m = re.search(rf"\b{k}=(\d+)/(\d+)ms", line)
+        if m:
+            out[k] = {"n": int(m.group(1)), "ms": int(m.group(2))}
+    return out
+
 def parse_tsens_max_c(line: str) -> float:
     m = re.search(r"\bmax=(-?\d+(?:\.\d+)?)C", line)
     return float(m.group(1)) if m else 0.0
@@ -318,6 +360,54 @@ def compute_delta_report(samples: list, label: str = "") -> dict:
             "slumber_entries": max(0, i1.get("slumber_entries", 0) - i0.get("slumber_entries", 0)),
         }
 
+
+    # Runtime PSCI CPU_SUSPEND vs WFI window delta
+    psci_delta = {}
+    p0, p1 = first.get("psci_idle", {}), last.get("psci_idle", {})
+    if p0 and p1 and "psci_ms" in p1:
+        dp_n = max(0, p1.get("psci_n", 0) - p0.get("psci_n", 0))
+        dp_ms = max(0, p1.get("psci_ms", 0) - p0.get("psci_ms", 0))
+        dc_n = max(0, p1.get("clst_n", 0) - p0.get("clst_n", 0))
+        dc_ms = max(0, p1.get("clst_ms", 0) - p0.get("clst_ms", 0))
+        dc_den = max(0, p1.get("clst_den", 0) - p0.get("clst_den", 0))
+        dd_n = max(0, p1.get("dom_n", 0) - p0.get("dom_n", 0))
+        dd_ms = max(0, p1.get("dom_ms", 0) - p0.get("dom_ms", 0))
+        dd_den = max(0, p1.get("dom_den", 0) - p0.get("dom_den", 0))
+        dw_ms = max(0, p1.get("wfi_ms", 0) - p0.get("wfi_ms", 0))
+        derr = max(0, p1.get("err", 0) - p0.get("err", 0))
+        tot_idle = dp_ms + dw_ms
+        psci_delta = {
+            "mode": p1.get("mode", 0),
+            "osi": p1.get("osi", 0),
+            "tripped": p1.get("tripped", 0),
+            "psci_n": dp_n,
+            "psci_ms": dp_ms,
+            "psci_pct": round(100.0 * dp_ms / tot_idle, 2) if tot_idle > 0 else 0.0,
+            "clst_n": dc_n,
+            "clst_ms": dc_ms,
+            "clst_pct": round(100.0 * dc_ms / tot_idle, 2) if tot_idle > 0 else 0.0,
+            "clst_den": dc_den,
+            "dom_n": dd_n,
+            "dom_ms": dd_ms,
+            "dom_pct": round(100.0 * dd_ms / tot_idle, 2) if tot_idle > 0 else 0.0,
+            "dom_den": dd_den,
+            "wfi_ms": dw_ms,
+            "err": derr,
+        }
+
+    # Qualcomm RPMh & SMEM hardware sleep-stats window delta
+    soc_delta = {}
+    ss0, ss1 = first.get("soc_sleep", {}), last.get("soc_sleep", {})
+    if ss0 and ss1:
+        for k in ("aosd", "cxsd", "ddr", "apss", "adsp", "cdsp", "wpss", "modem"):
+            if k in ss1:
+                a = ss0.get(k, {"n": 0, "ms": 0})
+                b = ss1[k]
+                soc_delta[k] = {
+                    "n": max(0, b["n"] - a["n"]),
+                    "ms": max(0, b["ms"] - a["ms"]),
+                }
+
     return {
         "label": label,
         "duration_s": round(dt_s, 1),
@@ -337,6 +427,8 @@ def compute_delta_report(samples: list, label: str = "") -> dict:
         "cpu": cpu_delta,
         "gpu": gpu_delta,
         "gpu_ring": ring_delta,
+        "psci_idle": psci_delta,
+        "soc_sleep": soc_delta,
     }
 
 
@@ -404,6 +496,8 @@ def collect_local_sample() -> dict:
         "gpu_ioreg": collect_gpu_ioreg(),
         "tsens_max_c": parse_tsens_max_c(sget("debug.x1e_tsens")),
         "fan_rpm": fan_rpm,
+        "psci_idle": parse_psci_idle(sget("machdep.x1e_cpu_idle")),
+        "soc_sleep": parse_soc_sleep_stats(sget("machdep.x1e_soc_sleep_stats")),
     }
 
 
@@ -450,6 +544,18 @@ def format_markdown(rep: dict) -> str:
             f"preempt={gr['preempts']} (tmo={gr['preempt_tmo']}), {gr['fps']} FPS (≥17ms misses: {gr['scanout_ge17ms']}), "
             f"RAW waits={gr['raw_waits']} ({gr['raw_avg_us']:.0f} µs, tmo={gr['raw_tmo']}), slumber entries={gr['slumber_entries']} |"
         )
+
+    pi = rep.get("psci_idle") or {}
+    if pi:
+        lines.append(
+            f"| CPU PSCI idle (`mode={pi['mode']}`, `osi={pi['osi']}`) | "
+            f"**{pi['psci_pct']}%** ({pi['psci_n']} entries), clst={pi['clst_n']} ({pi['clst_pct']}%, den={pi['clst_den']}), "
+            f"dom={pi['dom_n']} ({pi['dom_pct']}%, den={pi['dom_den']}), err={pi['err']} |"
+        )
+    ss = rep.get("soc_sleep") or {}
+    if ss:
+        parts = [f"{k}=+{v['n']}/+{v['ms']}ms" for k, v in ss.items()]
+        lines.append(f"| SoC HW sleep stats (`RPMh/SMEM Δ`) | " + ", ".join(parts) + " |")
     return "\n".join(lines)
 
 
@@ -516,6 +622,14 @@ def run_self_test() -> int:
             "raw_from_r0": 20, "raw_from_r1": 10, "raw_wait_us": 9000, "raw_wait_tmo": 0,
             "irq_tmo": 0, "slumber_entries": 2,
         },
+        "psci_idle": parse_psci_idle(
+            "mode=3 ready=1 osi=1 tripped=0 core=0x4 clst=0x1000044 dom=0x200c354 min_us=600 clst_us=2500 dom_us=9000 last_rc=0 "
+            "probe(n=1 cpu=3 rc=0 us=850 param=0x4) "
+            "tot(psci=1000/10000ms clst=100/2000ms/den=5 dom=10/500ms/den=1 wfi=500/2000ms skip=10 err=0 psci_pct=83.3%)"
+        ),
+        "soc_sleep": parse_soc_sleep_stats(
+            "rpmh(aosd=1/100ms cxsd=2/200ms ddr=3/300ms hdr=0,0,0,0) subsys(apss=0/0ms adsp=100/5000ms cdsp=5/1000ms wpss=- modem=-)"
+        ),
     }
     s1 = {
         "t": 160.0, "external": False, "pct": 79, "power_w": -11.5, "tsens_max_c": 43.0,
@@ -543,6 +657,14 @@ def run_self_test() -> int:
             "raw_from_r0": 50, "raw_from_r1": 20, "raw_wait_us": 29000, "raw_wait_tmo": 0,
             "irq_tmo": 0, "slumber_entries": 14,
         },
+        "psci_idle": parse_psci_idle(
+            "mode=3 ready=1 osi=1 tripped=0 core=0x4 clst=0x1000044 dom=0x200c354 min_us=600 clst_us=2500 dom_us=9000 last_rc=0 "
+            "probe(n=1 cpu=3 rc=0 us=850 param=0x4) "
+            "tot(psci=2000/69000ms clst=600/32000ms/den=15 dom=30/5500ms/den=3 wfi=600/3000ms skip=15 err=0 psci_pct=95.8%)"
+        ),
+        "soc_sleep": parse_soc_sleep_stats(
+            "rpmh(aosd=5/900ms cxsd=12/4200ms ddr=8/1300ms hdr=0,0,0,0) subsys(apss=10/4000ms adsp=250/55000ms cdsp=6/51000ms wpss=- modem=-)"
+        ),
     }
     rep = compute_delta_report([s0, s1], label="self-test")
     assert rep["duration_s"] == 60.0
@@ -566,6 +688,13 @@ def run_self_test() -> int:
     assert "GPU mode / Slumber %" in md
     assert "GPU Ring 0 (WS) fence waits" in md
     assert "GPU Rings & 90 Hz Scanout" in md
+    assert rep["psci_idle"]["psci_pct"] == 98.33
+    assert rep["psci_idle"]["clst_n"] == 500
+    assert rep["psci_idle"]["dom_n"] == 20
+    assert rep["soc_sleep"]["cxsd"]["ms"] == 4000
+    assert rep["soc_sleep"]["adsp"]["n"] == 150
+    assert "CPU PSCI idle" in md
+    assert "SoC HW sleep stats" in md
     cmp_md = format_compare(rep, rep)
     assert "Before / After Power Comparison" in cmp_md
     assert "GPU Ring 0 avg wait" in cmp_md
