@@ -22,7 +22,7 @@ extern "C" {
 /* ARM PSCI v0.2 / v1.0+ standard SMC function IDs (DEN0022D). */
 #define X1E_PSCI_FN_VERSION            0x84000000U
 #define X1E_PSCI_FN_FEATURES           0x8400000AU
-#define X1E_PSCI_FN_SET_SUSPEND_MODE   0x8400000EU
+#define X1E_PSCI_FN_SET_SUSPEND_MODE   0x8400000FU
 #define X1E_PSCI_FN_CPU_SUSPEND_64     0xC4000001U
 
 /* ARM PSCI standard 32-bit signed return codes. */

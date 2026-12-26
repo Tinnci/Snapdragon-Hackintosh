@@ -10,10 +10,11 @@ Add clean-room, opt-in runtime PSCI v1.1 CPU_SUSPEND retention and read-only
 Qualcomm RPMh/SMEM hardware sleep-stats observability in osfmk/arm64/cpu.c
 and bsd/dev/arm64/sysctl.c:
 
-  - Negotiates PSCI OSI mode (PSCI_SET_SUSPEND_MODE=1) on boot CPU 0 inside
-    cpu_machine_idle_init(TRUE) before SMP bring-up and before any core runs
-    CPU_SUSPEND (matching ARM DEN0022D section 5.1.18; opt-out via
-    x1e-psci-osi=0). Runtime idle mode still defaults strictly to 0 (WFI).
+  - Negotiates PSCI OSI mode (PSCI_SET_SUSPEND_MODE 0x8400000F = 1) on CPU 0
+    post-SMP in osfmk/kern/startup.c right after sheng-smp=1 brings secondary
+    cores online (matching Linux cpuidle_psci_domain_init and ARM DEN0022D
+    section 5.1.18; opt-out via x1e-psci-osi=0). Runtime idle mode still
+    defaults strictly to 0 (WFI).
   - Strictly rejects power-down StateType bits (bit 16 Original and bit 30
     Extended) across core/cluster/domain parameters.
   - Atomically masks IRQ/FIQ and preserves DAIF + x18 across smc #0 with
@@ -56,7 +57,7 @@ index 0000000..1111111
 +/* ARM PSCI v0.2 / v1.0+ standard SMC function IDs (DEN0022D). */
 +#define X1E_PSCI_FN_VERSION            0x84000000U
 +#define X1E_PSCI_FN_FEATURES           0x8400000AU
-+#define X1E_PSCI_FN_SET_SUSPEND_MODE   0x8400000EU
++#define X1E_PSCI_FN_SET_SUSPEND_MODE   0x8400000FU
 +#define X1E_PSCI_FN_CPU_SUSPEND_64     0xC4000001U
 +
 +/* ARM PSCI standard 32-bit signed return codes. */
@@ -687,7 +688,7 @@ index 1111111..2222222 100644
  #include <arm/machine_routines.h>
  #include <machine/atomic.h>
  #include <machine/machine_cpc.h>
-@@ -102,9 +108,699 @@
+@@ -102,9 +108,715 @@
  extern void arm64_force_wfi_clock_gate(void);
  #if defined(APPLETYPHOON)
  // <rdar://problem/15827409>
@@ -726,6 +727,7 @@ index 1111111..2222222 100644
 +static _Atomic int      x1e_psci_ready = 0;
 +static _Atomic int      x1e_psci_osi_active = 0;
 +static int32_t          x1e_psci_set_mode_rc = 0;
++static int              x1e_psci_osi_cpu = -1;
 +
 +static _Atomic int      x1e_idle_mode = X1E_IDLE_MODE_WFI;
 +static _Atomic uint32_t x1e_idle_min_us = X1E_PSCI_DEFAULT_MIN_US;
@@ -813,27 +815,35 @@ index 1111111..2222222 100644
 +}
 +
 +/*
-+ * Negotiate PSCI OS-Initiated (OSI) mode on boot CPU 0 before SMP bring-up and
-+ * before any CPU executes CPU_SUSPEND (per ARM DEN0022D section 5.1.18).
++ * Negotiate PSCI OS-Initiated (OSI) mode on CPU 0 after SMP bring-up completes
++ * and before any CPU executes CPU_SUSPEND (per ARM DEN0022D section 5.1.18,
++ * matching Linux cpuidle_psci_domain_init).
 + * Does not enable runtime CPU_SUSPEND; debug.x1e_cpu_idle_psci remains 0 (WFI).
 + */
-+static void
-+x1e_psci_early_osi_init(void)
++void x1e_psci_post_smp_osi_init(void);
++void
++x1e_psci_post_smp_osi_init(void)
 +{
++	processor_t prev = thread_bind(master_processor);
++	thread_block(THREAD_CONTINUE_NULL);
++	x1e_psci_osi_cpu = cpu_number();
 +	x1e_psci_probe_once();
-+	if (os_atomic_load(&x1e_psci_ready, acquire) == 0) {
-+		return;
++	if (os_atomic_load(&x1e_psci_ready, acquire) != 0 &&
++	    (x1e_psci_suspend_feat & (int32_t)X1E_PSCI_FEAT_OSI_BIT) != 0 &&
++	    x1e_psci_set_mode_feat >= 0 &&
++	    os_atomic_load(&x1e_psci_osi_active, acquire) == 0) {
++		int32_t rc = x1e_psci_smc4(X1E_PSCI_FN_SET_SUSPEND_MODE,
++		    X1E_PSCI_SUSPEND_MODE_OSI, 0ULL, 0ULL);
++		x1e_psci_set_mode_rc = rc;
++		if (rc == X1E_PSCI_RET_SUCCESS) {
++			os_atomic_store(&x1e_psci_osi_active, 1, release);
++		}
 +	}
-+	if ((x1e_psci_suspend_feat & (int32_t)X1E_PSCI_FEAT_OSI_BIT) == 0 ||
-+	    x1e_psci_set_mode_feat < 0) {
-+		return;
-+	}
-+	int32_t rc = x1e_psci_smc4(X1E_PSCI_FN_SET_SUSPEND_MODE,
-+	    X1E_PSCI_SUSPEND_MODE_OSI, 0ULL, 0ULL);
-+	x1e_psci_set_mode_rc = rc;
-+	if (rc == X1E_PSCI_RET_SUCCESS) {
-+		os_atomic_store(&x1e_psci_osi_active, 1, release);
-+	}
++	printf("[x1e-psci] post-SMP OSI: cpu=%d feat=%d rc=%d active=%d\n",
++	    x1e_psci_osi_cpu, x1e_psci_set_mode_feat, x1e_psci_set_mode_rc,
++	    os_atomic_load(&x1e_psci_osi_active, acquire));
++	thread_bind(prev);
++	thread_block(THREAD_CONTINUE_NULL);
 +}
 +
 +static inline uint32_t
@@ -1105,13 +1115,20 @@ index 1111111..2222222 100644
 +			uint64_t drain_ticks = 0ULL;
 +			nanoseconds_to_absolutetime(3ULL * NSEC_PER_MSEC, &drain_ticks);
 +			clock_delay_until(mach_absolute_time() + drain_ticks);
++			processor_t prev = thread_bind(master_processor);
++			thread_block(THREAD_CONTINUE_NULL);
++			x1e_psci_osi_cpu = cpu_number();
 +			int32_t rc = x1e_psci_smc4(X1E_PSCI_FN_SET_SUSPEND_MODE,
 +			    X1E_PSCI_SUSPEND_MODE_OSI, 0ULL, 0ULL);
 +			x1e_psci_set_mode_rc = rc;
++			if (rc == X1E_PSCI_RET_SUCCESS) {
++				os_atomic_store(&x1e_psci_osi_active, 1, release);
++			}
++			thread_bind(prev);
++			thread_block(THREAD_CONTINUE_NULL);
 +			if (rc != X1E_PSCI_RET_SUCCESS) {
 +				return -4;
 +			}
-+			os_atomic_store(&x1e_psci_osi_active, 1, release);
 +		}
 +	}
 +
@@ -1209,12 +1226,12 @@ index 1111111..2222222 100644
 +	int ext_sup = (x1e_psci_suspend_feat >= 0 &&
 +	    ((uint32_t)x1e_psci_suspend_feat & X1E_PSCI_FEAT_EXT_STATEID_BIT) != 0U) ? 1 : 0;
 +	return (size_t)scnprintf(buf, len,
-+	    "ver=%u.%u raw=0x%08x suspend_feat=0x%x (osi=%d ext=%d) set_mode_feat=%d ready=%d osi_active=%d set_mode_rc=%d",
++	    "ver=%u.%u raw=0x%08x suspend_feat=0x%x (osi=%d ext=%d) set_mode_feat=%d ready=%d osi_active=%d set_mode_rc=%d osi_cpu=%d",
 +	    major, minor, raw, (unsigned int)x1e_psci_suspend_feat,
 +	    osi_sup, ext_sup, x1e_psci_set_mode_feat,
 +	    os_atomic_load(&x1e_psci_ready, acquire),
 +	    os_atomic_load(&x1e_psci_osi_active, acquire),
-+	    x1e_psci_set_mode_rc);
++	    x1e_psci_set_mode_rc, x1e_psci_osi_cpu);
 +}
 +
 +size_t
@@ -1387,7 +1404,7 @@ index 1111111..2222222 100644
 +
  #if HAS_RETENTION_STATE
  extern void arm64_retention_wfi(void);
-@@ -645,7 +1341,9 @@ cpu_idle(void)
+@@ -645,7 +1357,9 @@ cpu_idle(void)
  			os_atomic_inc(&virt_wfi_entries, relaxed);
  			os_atomic_inc(&virt_idle_entries, relaxed);
  			os_atomic_inc(&virt_idle_exit[3], relaxed);
@@ -1398,7 +1415,7 @@ index 1111111..2222222 100644
  			arm64_retention_wfi();
  #else
  			__builtin_arm_wfi();
-@@ -1247,6 +1945,28 @@ cpu_machine_idle_init(boolean_t from_boot)
+@@ -1247,6 +1961,22 @@ cpu_machine_idle_init(boolean_t from_boot)
  		if (PE_parse_boot_argn("idle-wfe", &idle_wfe, sizeof(idle_wfe))) {
  			idle_wfe_poll = idle_wfe != 0;
  		}
@@ -1411,12 +1428,6 @@ index 1111111..2222222 100644
 +		}
 +		(void)x1e_cpu_idle_set_cluster_us(X1E_PSCI_DEFAULT_CLUSTER_US);
 +		(void)x1e_cpu_idle_set_domain_us(X1E_PSCI_DEFAULT_DOMAIN_US);
-+
-+		uint32_t x1e_osi = 0U;
-+		PE_parse_boot_argn("x1e-psci-osi", &x1e_osi, sizeof(x1e_osi));
-+		if (x1e_osi != 0U) {
-+			x1e_psci_early_osi_init();
-+		}
 +
 +		uint32_t x1e_psci_mode = X1E_IDLE_MODE_WFI;
 +		if (PE_parse_boot_argn("x1e-cpu-idle-psci", &x1e_psci_mode, sizeof(x1e_psci_mode)) &&
@@ -1604,3 +1615,22 @@ index 1111111..2222222 100644
 +    "X1E80100 PSCI CPU_SUSPEND core retention power_state param (powerdown bits rejected)");
  #endif /* defined(__arm64__) && defined(BCM2837) */
  
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index c5ff9c1..d8aa201 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -934,6 +934,14 @@ kernel_bootstrap_thread(void)
+ 				    armcpu_smp_step[c], armcpu_smp_fail[c], armcpu_smp_psci_rc[c]);
+ 			}
+ 		}
++		{
++			extern void x1e_psci_post_smp_osi_init(void);
++			uint32_t x1e_osi = 1U;
++			PE_parse_boot_argn("x1e-psci-osi", &x1e_osi, sizeof(x1e_osi));
++			if (x1e_osi != 0U) {
++				x1e_psci_post_smp_osi_init();
++			}
++		}
+ 	}
+ #endif
+ 	/*

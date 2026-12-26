@@ -36,6 +36,13 @@ make_base_in(void)
 static void
 test_safe_retention_guard(void)
 {
+	/* Verify ARM DEN0022D SMC function IDs (0x8400000E is SYSTEM_SUSPEND, not SET_SUSPEND_MODE). */
+	assert(X1E_PSCI_FN_VERSION == 0x84000000U);
+	assert(X1E_PSCI_FN_FEATURES == 0x8400000AU);
+	assert(X1E_PSCI_FN_SET_SUSPEND_MODE == 0x8400000FU);
+	assert(X1E_PSCI_FN_SET_SUSPEND_MODE != 0x8400000EU);
+	assert(X1E_PSCI_FN_CPU_SUSPEND_64 == 0xC4000001U);
+
 	assert(!x1e_psci_param_is_safe_retention(0U));
 	assert(x1e_psci_param_is_safe_retention(0x00000004U));  /* cpu-sleep-0 */
 	assert(x1e_psci_param_is_safe_retention(0x01000044U));  /* cluster-sleep-0 */
