@@ -382,6 +382,7 @@ static void usbU3GuardianThread(void *, wait_result_t)
     }
 
     for (;;) {
+        bool anyConnectedOrResuming = false;
         for (uint32_t i = 0; i < 3u; i++) {
             volatile uint32_t *base = bases[i];
             if (!base || capLens[i] < 0x20u) continue;
@@ -397,6 +398,8 @@ static void usbU3GuardianThread(void *, wait_result_t)
             // Port 1 (USB2): handle 2-phase Resume (PLS=15 -> 20ms -> PLS=0)
             uint32_t p1Off = capLens[i] + 0x400u;
             uint32_t p1 = mmioRead32(base, p1Off);
+            if ((p1 & 1u) != 0u || usb2ResumeCountdown[i] > 0u)
+                anyConnectedOrResuming = true;
             uint32_t p1Pls = (p1 >> 5) & 0xfu;
             if (usb2ResumeCountdown[i] > 0) {
                 if (--usb2ResumeCountdown[i] == 0) {
@@ -423,6 +426,8 @@ static void usbU3GuardianThread(void *, wait_result_t)
             // Port 2 (USB3): direct LWS=1, PLS=0 (U0)
             uint32_t p2Off = capLens[i] + 0x410u;
             uint32_t p2 = mmioRead32(base, p2Off);
+            if ((p2 & 1u) != 0u)
+                anyConnectedOrResuming = true;
 #if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
             if (hasP0Pair && kControllers[i].busNum == 2u)
                 p0Root::p0Idle(p1 == 0x0e0002a0u && p2 == 0x0e0002a0u);
@@ -437,7 +442,11 @@ static void usbU3GuardianThread(void *, wait_result_t)
                 }
             }
         }
-        IOSleep(5);
+#if X1E_USB4_HANDOFF && !X1E_USB4_PORT2
+        IOSleep(anyConnectedOrResuming ? 5 : (hasP0Pair ? 10 : 50));
+#else
+        IOSleep(anyConnectedOrResuming ? 5 : 50);
+#endif
     }
 }
 
@@ -762,6 +771,8 @@ void X1EUsbXhciNub::pollLoop()
 {
     IOMemoryMap *map = nullptr;
     volatile uint32_t *base = nullptr;
+    uint32_t capLen = 0;
+    uint32_t maxPorts = 0;
     uint32_t rtsOff = 0;
     auto *rx = usbRx::lookup(fBusNum, fPhys);
     bool observeRx = rx && __atomic_load_n(&rx->state, __ATOMIC_ACQUIRE) == 8u;
@@ -772,6 +783,9 @@ void X1EUsbXhciNub::pollLoop()
             md->release();
             if (map) {
                 base = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+                capLen = mmioRead32(base, 0x00u) & 0xffu;
+                maxPorts = (mmioRead32(base, 0x04u) >> 24) & 0xffu;
+                if (maxPorts > 8u) maxPorts = 8u;
                 rtsOff = mmioRead32(base, 0x18u) & ~0x1fu;
             }
         }
@@ -782,6 +796,7 @@ void X1EUsbXhciNub::pollLoop()
                              rtsOff <= kXhciWindowBytes - 0x80u;
     while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
         bool deliveredPendingIo = false;
+        bool anyIrqFired = false;
         for (int s = 0; s < 3; s++) {
             if (__atomic_load_n(&fIrq[s].enabled, __ATOMIC_ACQUIRE) && fIrq[s].handler) {
                 bool fire = true;
@@ -805,6 +820,7 @@ void X1EUsbXhciNub::pollLoop()
                     }
                 }
                 if (fire) {
+                    anyIrqFired = true;
                     IOInterruptAction fn = fIrq[s].handler;
                     OSObject *tgt = fIrq[s].target;
                     void *ref = fIrq[s].refCon;
@@ -817,12 +833,23 @@ void X1EUsbXhciNub::pollLoop()
                 }
             }
         }
+        bool hasConnectedPort = true;
+        if (base && capLen >= 0x20u && capLen <= 0x100u && maxPorts > 0u) {
+            hasConnectedPort = false;
+            for (uint32_t p = 0u; p < maxPorts; ++p) {
+                const uint32_t portsc = mmioRead32(base, capLen + 0x400u + p * 0x10u);
+                if ((portsc & (1u | (1u << 17))) != 0u) { // CCS or CSC
+                    hasConnectedPort = true;
+                    break;
+                }
+            }
+        }
         const bool eligible = pollCapable &&
             __atomic_load_n(&rx->state, __ATOMIC_ACQUIRE) == 8u &&
             __atomic_load_n(&rx->live, __ATOMIC_ACQUIRE) == usbRx::newRx &&
             __atomic_load_n(&fIrq[1].enabled, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE);
-        pollWindow.rest(eligible, deliveredPendingIo);
+        pollWindow.rest(eligible, deliveredPendingIo, anyIrqFired, hasConnectedPort);
     }
 
     if (map)
