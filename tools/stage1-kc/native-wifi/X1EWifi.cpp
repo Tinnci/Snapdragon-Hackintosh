@@ -40,6 +40,8 @@ extern "C" {
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
 }
+#include "X1EStaPsPolicy.h"
+#include "X1EPcieAspmPolicy.h"
 #include <sys/errno.h>
 #include <sys/kern_control.h>
 #include <sys/kpi_mbuf.h>
@@ -111,6 +113,8 @@ struct Map {
     }
     uint32_t r32(uint32_t o) const { uint32_t v = *reinterpret_cast<volatile uint32_t *>(va + o); __builtin_arm_dsb(0xf); return v; }
     void w32(uint32_t o, uint32_t v) const { *reinterpret_cast<volatile uint32_t *>(va + o) = v; __builtin_arm_dsb(0xf); }
+    uint16_t r16(uint32_t o) const { uint16_t v = *reinterpret_cast<volatile uint16_t *>(va + o); __builtin_arm_dsb(0xf); return v; }
+    void w16(uint32_t o, uint16_t v) const { *reinterpret_cast<volatile uint16_t *>(va + o) = v; __builtin_arm_dsb(0xf); }
 };
 
 Map gCfg, gDbi, gAtu, gBar;
@@ -541,6 +545,10 @@ void *bMapPhys(uint64_t pa, size_t n)
 Map gParf;
 uint32_t gLastLnk = 0, gLastLtssm = 0;
 uint64_t gLinkChecks = 0;
+
+// Forward declaration for emergency ASPM L0 rollback on link drop.
+void aspmEmergencyRollback(const char *why);
+
 void linkWatch(const char *where)
 {
     if (!gLinkWatch || !gDbi.va || !gParf.va)
@@ -555,6 +563,7 @@ void linkWatch(const char *where)
         gLastLtssm = ltssm;
     }
     if (!(lnk & 0x2000u)) {
+        aspmEmergencyRollback("linkWatch-down");
         xlog("LINK DOWN (%s): parking the Wi-Fi worker so nothing touches BAR0; LNKSTA=%#x LTSSM=%#x\n", where, lnk, ltssm);
         for (int i = 0; i < 20; i++) {
             IOSleep(50);
@@ -1273,6 +1282,254 @@ int statsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_stats, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
                   nullptr, 0, statsSysctl, "", "X1E W10: Wi-Fi IRQ, worker, DMA, buffer & ring telemetry");
 
+int staPsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    int val = nw_wifi_sta_ps_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    const x1e_sta_ps_mode_t parsed = x1e_sta_ps_parse_mode(val);
+    if (!parsed.valid)
+        return EINVAL;
+    if (nw_wifi_sta_ps_set(val) != 0)
+        return EINVAL;
+    wifiWake();
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_sta_ps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, staPsSysctl, "I", "X1E WCN7850 STA dynamic PS (0=off, 1=100ms, 25..1000=timeout_ms)");
+
+int staPsStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr)
+        return EPERM;
+    nw_sta_ps_stats st = {};
+    nw_wifi_sta_ps_stats_get(&st);
+    char buf[192];
+    const int n = snprintf(buf, sizeof(buf),
+                           "want=%d applied=%d timeout_ms=%d rc=%d applies=%u errs=%u trips=%u unexp_disc=%u",
+                           st.want, st.applied, st.timeout_ms, st.last_rc,
+                           st.applies, st.errs, st.trips, st.unexp_disc);
+    if (n <= 0)
+        return 0;
+    const size_t outLen = static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) + 1u : sizeof(buf);
+    return SYSCTL_OUT(req, buf, outLen);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_sta_ps_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, staPsStatsSysctl, "A", "X1E WCN7850 STA dynamic PS counters and circuit-breaker telemetry");
+
+// ---------------------------------------------------------------- PCIe4 ASPM L1 / L1.1 / L1.2 (opt-in, default 0 = L0)
+volatile int      gAspmWant           = X1E_ASPM_MODE_OFF;
+volatile int      gAspmApplied        = X1E_ASPM_MODE_OFF;
+volatile int      gAspmDirty          = 0;
+volatile int      gAspmTripped        = 0;
+volatile int      gAspmLastRc         = 0;
+volatile uint32_t gAspmApplies        = 0u;
+volatile uint32_t gAspmConsecErrs     = 0u;
+volatile uint32_t gAspmTotalErrs      = 0u;
+volatile uint32_t gAspmTrips          = 0u;
+volatile uint32_t gAspmLastLtssm      = 0u;
+volatile uint64_t gAspmLtssmL0        = 0ULL;
+volatile uint64_t gAspmLtssmL1        = 0ULL;
+volatile uint64_t gAspmLtssmOther     = 0ULL;
+uint64_t          gAspmBasePoolFails  = 0ULL;
+
+uint32_t aspmMapRd32(void *c, uint32_t o) { return static_cast<const Map *>(c)->r32(o); }
+void     aspmMapWr32(void *c, uint32_t o, uint32_t v) { static_cast<const Map *>(c)->w32(o, v); }
+uint16_t aspmMapRd16(void *c, uint32_t o) { return static_cast<const Map *>(c)->r16(o); }
+void     aspmMapWr16(void *c, uint32_t o, uint16_t v) { static_cast<const Map *>(c)->w16(o, v); }
+
+static inline x1e_pcie_reg_ops_t aspmOpsFor(Map &m)
+{
+    x1e_pcie_reg_ops_t ops = {&m, aspmMapRd32, aspmMapWr32, aspmMapRd16, aspmMapWr16};
+    return ops;
+}
+
+void aspmEmergencyRollback(const char *why)
+{
+    if (__atomic_load_n(&gAspmApplied, __ATOMIC_ACQUIRE) == X1E_ASPM_MODE_OFF &&
+        __atomic_load_n(&gAspmWant, __ATOMIC_ACQUIRE) == X1E_ASPM_MODE_OFF)
+        return;
+    if (!gDbi.va || !gCfg.va || !gCfgLock)
+        return;
+
+    IOSimpleLockLock(gCfgLock);
+    x1e_pcie_reg_ops_t rpOps = aspmOpsFor(gDbi);
+    x1e_pcie_reg_ops_t epOps = aspmOpsFor(gCfg);
+    x1e_pcie_port_caps_t rpCaps = {}, epCaps = {};
+    const bool rpOk = x1e_pcie_read_port_caps(&rpOps, &rpCaps);
+    const bool epAlive = rpOk && ((rpCaps.lnksta & X1E_LNKSTA_DL_ACTIVE) != 0u);
+    if (epAlive) {
+        (void)x1e_pcie_read_port_caps(&epOps, &epCaps);
+        x1e_pcie_disable_aspm(&rpOps, &epOps, &rpCaps, &epCaps);
+    } else if (rpOk) {
+        /* Link already down: only clear RP-side ASPM/L1SS safely without touching dead EP CFG. */
+        uint16_t v = rpOps.rd16(rpOps.ctx, (uint32_t)rpCaps.exp_cap + X1E_EXP_LNKCTL_OFF);
+        rpOps.wr16(rpOps.ctx, (uint32_t)rpCaps.exp_cap + X1E_EXP_LNKCTL_OFF, (uint16_t)(v & ~X1E_LNKCTL_ASPM_MASK));
+        if (rpCaps.l1ss_cap_off != 0u) {
+            uint32_t c1 = rpOps.rd32(rpOps.ctx, (uint32_t)rpCaps.l1ss_cap_off + X1E_L1SS_CTL1_OFF);
+            rpOps.wr32(rpOps.ctx, (uint32_t)rpCaps.l1ss_cap_off + X1E_L1SS_CTL1_OFF, c1 & ~X1E_L1SS_EN_MASK);
+        }
+    }
+    IOSimpleLockUnlock(gCfgLock);
+
+    __atomic_store_n(&gAspmApplied, X1E_ASPM_MODE_OFF, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAspmWant, X1E_ASPM_MODE_OFF, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAspmDirty, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAspmTripped, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gAspmTrips, 1u, __ATOMIC_RELAXED);
+    xlog("pcie4 aspm EMERGENCY ROLLBACK to L0 (%s, epAlive=%d)\n", why ? why : "?", epAlive ? 1 : 0);
+}
+
+void aspmSampleAndCheckHealth()
+{
+    if (!gParf.va || !gDbi.va)
+        return;
+    /* Sample PARF LTSSM first (never wakes the link). */
+    const uint32_t ltssm = gParf.r32(0x1b0);
+    __atomic_store_n(&gAspmLastLtssm, ltssm, __ATOMIC_RELAXED);
+    if (x1e_pcie_ltssm_is_l0(ltssm))
+        __atomic_add_fetch(&gAspmLtssmL0, 1ULL, __ATOMIC_RELAXED);
+    else if (x1e_pcie_ltssm_is_l1(ltssm))
+        __atomic_add_fetch(&gAspmLtssmL1, 1ULL, __ATOMIC_RELAXED);
+    else
+        __atomic_add_fetch(&gAspmLtssmOther, 1ULL, __ATOMIC_RELAXED);
+
+    if (__atomic_load_n(&gAspmApplied, __ATOMIC_ACQUIRE) != X1E_ASPM_MODE_OFF) {
+        const uint16_t lnksta = gDbi.r16(kPcieCap + X1E_EXP_LNKSTA_OFF);
+        const bool linkLost = ((lnksta & X1E_LNKSTA_DL_ACTIVE) == 0u);
+        const bool dmaFault = (gPoolFails > gAspmBasePoolFails);
+        if (x1e_pcie_aspm_should_trip(0u, linkLost, dmaFault)) {
+            aspmEmergencyRollback(linkLost ? "dl_active-lost" : "dma-fault");
+        }
+    }
+}
+
+void aspmStep()
+{
+    if (!__atomic_load_n(&gAspmDirty, __ATOMIC_ACQUIRE))
+        return;
+    if (!gDbi.va || !gCfg.va || !gCfgLock)
+        return;
+
+    const int want = __atomic_load_n(&gAspmWant, __ATOMIC_ACQUIRE);
+    /* Never enable ASPM before firmware & MHI bring-up reach stage 4; rollback to 0 is always immediate. */
+    if (want != X1E_ASPM_MODE_OFF && nw_wifi_stats.stage < 4u)
+        return;
+
+    __atomic_store_n(&gAspmDirty, 0, __ATOMIC_RELEASE);
+    if (want != X1E_ASPM_MODE_OFF && __atomic_load_n(&gAspmTripped, __ATOMIC_ACQUIRE) != 0) {
+        __atomic_store_n(&gAspmLastRc, -EIO, __ATOMIC_RELAXED);
+        return;
+    }
+
+    IOSimpleLockLock(gCfgLock);
+    x1e_pcie_reg_ops_t rpOps = aspmOpsFor(gDbi);
+    x1e_pcie_reg_ops_t epOps = aspmOpsFor(gCfg);
+    x1e_pcie_port_caps_t rpCaps = {}, epCaps = {};
+    int rc = -ENODEV;
+    x1e_pcie_aspm_plan_t plan = {};
+    if (x1e_pcie_read_port_caps(&rpOps, &rpCaps) &&
+        ((rpCaps.lnksta & X1E_LNKSTA_DL_ACTIVE) != 0u) &&
+        x1e_pcie_read_port_caps(&epOps, &epCaps)) {
+        plan = x1e_pcie_compute_aspm_plan(want, &rpCaps, &epCaps);
+        if (!plan.valid) {
+            rc = -EOPNOTSUPP;
+        } else {
+            rc = x1e_pcie_apply_aspm_plan(&rpOps, &epOps, &rpCaps, &epCaps, &plan, X1E_ASPM_WCN7850_VID_DID);
+        }
+    }
+    IOSimpleLockUnlock(gCfgLock);
+
+    __atomic_store_n(&gAspmLastRc, rc, __ATOMIC_RELAXED);
+    if (rc == 0) {
+        __atomic_store_n(&gAspmApplied, want, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAspmConsecErrs, 0u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&gAspmApplies, 1u, __ATOMIC_RELAXED);
+        gAspmBasePoolFails = gPoolFails;
+        xlog("pcie4 aspm applied mode=%d l1=%d clkpm=%d l1ss=%#x ltr=%d cm=%uus tpwr=%uus ltr_thr=%uus\n",
+             want, plan.enable_l1 ? 1 : 0, plan.enable_clkpm ? 1 : 0, plan.l1ss_en_bits,
+             plan.enable_ltr ? 1 : 0, plan.cm_restore_us, plan.tpwr_us, plan.ltr_thresh_us);
+    } else {
+        __atomic_add_fetch(&gAspmTotalErrs, 1u, __ATOMIC_RELAXED);
+        const uint32_t ce = __atomic_add_fetch(&gAspmConsecErrs, 1u, __ATOMIC_ACQ_REL);
+        if (rc == -5 || x1e_pcie_aspm_should_trip(ce, false, false)) {
+            __atomic_store_n(&gAspmApplied, X1E_ASPM_MODE_OFF, __ATOMIC_RELEASE);
+            __atomic_store_n(&gAspmWant, X1E_ASPM_MODE_OFF, __ATOMIC_RELEASE);
+            __atomic_store_n(&gAspmTripped, 1, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&gAspmTrips, 1u, __ATOMIC_RELAXED);
+        }
+        xlog("pcie4 aspm apply mode=%d FAILED rc=%d consec=%u trip=%d\n",
+             want, rc, ce, __atomic_load_n(&gAspmTripped, __ATOMIC_ACQUIRE));
+    }
+}
+
+int aspmSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    int val = __atomic_load_n(&gAspmWant, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (!x1e_pcie_aspm_mode_valid(val))
+        return EINVAL;
+    /* Explicitly re-arming or disabling clears any previous circuit-breaker latch. */
+    __atomic_store_n(&gAspmTripped, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAspmConsecErrs, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gAspmWant, val, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAspmDirty, 1, __ATOMIC_RELEASE);
+    wifiWake();
+    return 0;
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_aspm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+                  nullptr, 0, aspmSysctl, "I", "X1E PCIe4 WCN7850 ASPM mode (0=L0 off, 1=L1+ClkPM, 2=L1+L1.1+L1.2 L1SS)");
+
+int aspmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr)
+        return EPERM;
+    /* Read PARF LTSSM BEFORE touching RP/EP config space so we capture untouched L1/L1.2 state. */
+    const uint32_t ltssm = gParf.va ? gParf.r32(0x1b0) : 0u;
+    x1e_pcie_port_caps_t rp = {}, ep = {};
+    bool rpOk = false, epOk = false;
+    if (gDbi.va && gCfg.va && gCfgLock) {
+        IOSimpleLockLock(gCfgLock);
+        x1e_pcie_reg_ops_t rpOps = aspmOpsFor(gDbi);
+        x1e_pcie_reg_ops_t epOps = aspmOpsFor(gCfg);
+        rpOk = x1e_pcie_read_port_caps(&rpOps, &rp);
+        if (rpOk && ((rp.lnksta & X1E_LNKSTA_DL_ACTIVE) != 0u))
+            epOk = x1e_pcie_read_port_caps(&epOps, &ep);
+        IOSimpleLockUnlock(gCfgLock);
+    }
+    char buf[512];
+    const int n = snprintf(
+        buf, sizeof(buf),
+        "want=%d applied=%d trip=%d rc=%d applies=%u errs=%u trips=%u "
+        "ltssm=%#x(st=%#x l0=%llu l1=%llu oth=%llu) "
+        "rp(ok=%d exp=%#x lnkcap=%#x lnkctl=%#x lnksta=%#x devcap2=%#x devctl2=%#x l1ss=%#x cap=%#x ctl1=%#x ctl2=%#x) "
+        "ep(ok=%d exp=%#x lnkcap=%#x lnkctl=%#x lnksta=%#x devcap2=%#x devctl2=%#x l1ss=%#x cap=%#x ctl1=%#x ctl2=%#x)",
+        __atomic_load_n(&gAspmWant, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gAspmApplied, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gAspmTripped, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&gAspmLastRc, __ATOMIC_RELAXED),
+        __atomic_load_n(&gAspmApplies, __ATOMIC_RELAXED),
+        __atomic_load_n(&gAspmTotalErrs, __ATOMIC_RELAXED),
+        __atomic_load_n(&gAspmTrips, __ATOMIC_RELAXED),
+        ltssm, ltssm & X1E_PARF_LTSSM_STATE_MASK,
+        static_cast<unsigned long long>(__atomic_load_n(&gAspmLtssmL0, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gAspmLtssmL1, __ATOMIC_RELAXED)),
+        static_cast<unsigned long long>(__atomic_load_n(&gAspmLtssmOther, __ATOMIC_RELAXED)),
+        rpOk ? 1 : 0, rp.exp_cap, rp.lnkcap, rp.lnkctl, rp.lnksta, rp.devcap2, rp.devctl2,
+        rp.l1ss_cap_off, rp.l1ss_cap, rp.l1ss_ctl1, rp.l1ss_ctl2,
+        epOk ? 1 : 0, ep.exp_cap, ep.lnkcap, ep.lnkctl, ep.lnksta, ep.devcap2, ep.devctl2,
+        ep.l1ss_cap_off, ep.l1ss_cap, ep.l1ss_ctl1, ep.l1ss_ctl2);
+    if (n <= 0)
+        return 0;
+    const size_t outLen = static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) + 1u : sizeof(buf);
+    return SYSCTL_OUT(req, buf, outLen);
+}
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_wifi_aspm_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+                  nullptr, 0, aspmStatsSysctl, "A", "X1E PCIe4 WCN7850 ASPM, L1SS, and PARF LTSSM live telemetry");
+
 void updateStatsSnapshot(const nw_wifi_status &st, uint64_t activePermille, uint64_t cpuMs, uint64_t stepMs,
                          uint64_t maxStepUs, uint64_t rounds, uint64_t yields, uint32_t framesDelta, uint64_t irqsDelta)
 {
@@ -1383,6 +1640,25 @@ void bsdServicesStart()
     sysctl_register_oid(&sysctl__debug_x1e_wifi_supplicant);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_plist);
     sysctl_register_oid(&sysctl__debug_x1e_wifi_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_sta_ps);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_sta_ps_stats);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm);
+    sysctl_register_oid(&sysctl__debug_x1e_wifi_aspm_stats);
+    {
+        int bootStaPs = 0;
+        if (PE_parse_boot_argn("x1e-wifi-sta-ps", &bootStaPs, sizeof(bootStaPs)) &&
+            bootStaPs != 0 && x1e_sta_ps_parse_mode(bootStaPs).valid) {
+            (void)nw_wifi_sta_ps_set(bootStaPs);
+            wifiWake();
+        }
+        int bootAspm = 0;
+        if (PE_parse_boot_argn("x1e-wifi-aspm", &bootAspm, sizeof(bootAspm)) &&
+            bootAspm != 0 && x1e_pcie_aspm_mode_valid(bootAspm)) {
+            __atomic_store_n(&gAspmWant, bootAspm, __ATOMIC_RELEASE);
+            __atomic_store_n(&gAspmDirty, 1, __ATOMIC_RELEASE);
+            wifiWake();
+        }
+    }
     x1e_wifi_awdl_register_sysctl();
     const uint8_t *d;
     size_t n;
@@ -1444,6 +1720,7 @@ void worker(void *, wait_result_t)
     uint32_t lastFramesDelta = 0;
     for (;;) {
         const uint64_t stepBegan = nowNs();
+        aspmStep();
         const int busy = nw_wifi_step();
         const uint64_t stepNs = nowNs() - stepBegan;
         activeNs += stepNs;
@@ -1564,6 +1841,7 @@ void worker(void *, wait_result_t)
             lastIrqsDelta = curIrqs - reportedIrqs;
             updateStatsSnapshot(st, lastPermille, lastCpuMs, lastStepMs, lastMaxStepUs, lastRounds, lastYields,
                                 lastFramesDelta, lastIrqsDelta);
+            aspmSampleAndCheckHealth();
             reportedCpu = cpuNow;
             reportedFrames = curFrames;
             reportedIrqs = curIrqs;

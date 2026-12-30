@@ -16,6 +16,7 @@ SRC="$ROOT/build/ath12k/src"
 REPO="${ATH12K_REPO:-https://github.com/UniXNU/Ath12kWifi.git}"
 BASE=61c3fac122ccfdc54c4adc70eae93c545918928c
 PATCH="$ROOT/patches/drivers/Ath12kWifi-x1e-overlay.patch"
+STA_PS_PATCH="$ROOT/patches/drivers/Ath12kWifi-sta-ps.patch"
 
 if [ -e "$SRC" ]; then
   if [ "${1:-}" = --force ]; then
@@ -30,6 +31,9 @@ mkdir -p "$(dirname "$SRC")"
 git clone -q "$REPO" "$SRC"
 git -C "$SRC" checkout -q "$BASE"
 git -C "$SRC" apply --whitespace=nowarn "$PATCH"
+if [ -f "$STA_PS_PATCH" ]; then
+  git -C "$SRC" apply --whitespace=nowarn "$STA_PS_PATCH"
+fi
 chmod +x "$SRC/tools/test-awdl-proto.py" "$SRC/tools/test-p2p-awdl.py" 2>/dev/null || true
 echo "$BASE" > "$SRC/.ref-revision"
 

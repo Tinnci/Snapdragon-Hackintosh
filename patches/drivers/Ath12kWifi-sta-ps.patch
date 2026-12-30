@@ -1,0 +1,183 @@
+--- a/include/nw_abi.h
++++ b/include/nw_abi.h
+@@ -228,6 +228,19 @@
+ void nw_awdl_set_dp_mode(uint32_t mode);
+ uint32_t nw_awdl_get_dp_mode(void);
+ void nw_awdl_get_dp_stats(struct nw_awdl_dp_stats *out);
++struct nw_sta_ps_stats {
++  int      want;
++  int      applied;
++  int      timeout_ms;
++  int      last_rc;
++  uint32_t applies;
++  uint32_t errs;
++  uint32_t trips;
++  uint32_t unexp_disc;
++};
++int  nw_wifi_sta_ps_set(int mode);
++int  nw_wifi_sta_ps_get(void);
++void nw_wifi_sta_ps_stats_get(struct nw_sta_ps_stats *out);
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -11,6 +11,18 @@
+ 
+ #define UI_BSS_MAX 128
+ static spinlock_t boundary_lock;
++static int      sta_ps_want = 0;         /* 0=off (default), 1=100ms, 25..1000=timeout_ms */
++static int      sta_ps_timeout_ms = 100;
++static int      sta_ps_applied = 0;
++static bool     sta_ps_dirty = false;
++static bool     sta_ps_tripped = false;
++static int      sta_ps_last_rc = 0;
++static uint32_t sta_ps_applies = 0;
++static uint32_t sta_ps_errs = 0;
++static uint32_t sta_ps_trips = 0;
++static uint32_t sta_ps_unexp_disc = 0;
++static u64      sta_ps_disc_win_ms = 0;
++static uint32_t sta_ps_disc_in_win = 0;
+ static struct nw_wifi_status status;
+ static struct nw_bss_info *bsses;
+ static unsigned bss_count, rx_drops;
+@@ -362,10 +374,31 @@
+     if (result && status.state != NW_STA_UP) {
+       join_waiting = false;
+       status.state = NW_STA_UP; status.result = NW_RES_OK;
++      if (sta_ps_want > 0 && !sta_ps_tripped) sta_ps_dirty = true;
+       sync_p2p_coex_locked();
+       lx_shared_spin_unlock(&boundary_lock); if (nw_events.connect_done) nw_events.connect_done(NW_RES_OK); return;
+     }
+     if (!result && status.state == NW_STA_UP) {
++      if (sta_ps_applied != 0 && !stopping && radio.enabled && !radio.pending &&
++          ui.operation != NW_CONTROL_DISCONNECT_REQUEST) {
++        u64 now_d = lx_now_ms();
++        sta_ps_unexp_disc++;
++        if (sta_ps_disc_win_ms == 0 || now_d < sta_ps_disc_win_ms ||
++            (now_d - sta_ps_disc_win_ms) > 60000ULL) {
++          sta_ps_disc_win_ms = now_d ? now_d : 1ULL;
++          sta_ps_disc_in_win = 1u;
++        } else {
++          sta_ps_disc_in_win++;
++          if (sta_ps_disc_in_win >= 2u) {
++            sta_ps_tripped = true;
++            sta_ps_want = 0;
++            sta_ps_dirty = true;
++            sta_ps_trips++;
++            lx_log(4, "wifi: sta-ps circuit breaker tripped after %u unexpected disconnects",
++                   sta_ps_disc_in_win);
++          }
++        }
++      }
+       clear_connection(NW_STA_IDLE); epoch++;
+       sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
+       lx_shared_spin_unlock(&boundary_lock);
+@@ -833,6 +866,51 @@
+       lx_shared_spin_unlock(&boundary_lock); lx_log(4, "wifi: radio request failed: %d", result);
+     }
+   }
++  {
++    bool ps_dirty = false;
++    bool ps_want_en = false;
++    int  ps_tmo = 100;
++    lx_shared_spin_lock(&boundary_lock);
++    if (sta_ps_dirty) {
++      ps_dirty = true;
++      ps_want_en = (!sta_ps_tripped && sta_ps_want > 0);
++      ps_tmo = sta_ps_timeout_ms;
++    }
++    lx_shared_spin_unlock(&boundary_lock);
++    if (ps_dirty) {
++      struct net_device *ps_dev = nw_cfg80211_primary();
++      if (ps_dev && ps_dev->ieee80211_ptr && ps_dev->ieee80211_ptr->wiphy) {
++        struct cfg80211_registered_device *rdev = wiphy_to_rdev(ps_dev->ieee80211_ptr->wiphy);
++        int ps_rc = -EOPNOTSUPP;
++        if (rdev && rdev->ops && rdev->ops->set_power_mgmt) {
++          rtnl_lock();
++          wiphy_lock(&rdev->wiphy);
++          ps_rc = rdev->ops->set_power_mgmt(&rdev->wiphy, ps_dev, ps_want_en, ps_want_en ? ps_tmo : -1);
++          wiphy_unlock(&rdev->wiphy);
++          rtnl_unlock();
++        }
++        lx_shared_spin_lock(&boundary_lock);
++        sta_ps_last_rc = ps_rc;
++        if (ps_rc == 0) {
++          sta_ps_applied = ps_want_en ? 1 : 0;
++          sta_ps_applies++;
++          sta_ps_dirty = false;
++          lx_shared_spin_unlock(&boundary_lock);
++          lx_log(6, "wifi: sta-ps %s (timeout=%dms)", ps_want_en ? "enabled" : "disabled", ps_want_en ? ps_tmo : -1);
++        } else {
++          sta_ps_errs++;
++          sta_ps_dirty = false;
++          if (sta_ps_errs >= 3u) {
++            sta_ps_tripped = true;
++            sta_ps_want = 0;
++            sta_ps_trips++;
++          }
++          lx_shared_spin_unlock(&boundary_lock);
++          lx_log(4, "wifi: sta-ps set(%d, %dms) failed: %d", ps_want_en ? 1 : 0, ps_tmo, ps_rc);
++        }
++      }
++    }
++  }
+   struct net_device *scan_dev = nw_cfg80211_primary();
+   bool hw_scanning = scan_dev && scan_dev->ieee80211_ptr &&
+                      READ_ONCE(wiphy_to_rdev(scan_dev->ieee80211_ptr->wiphy)->scan_req) != NULL;
+@@ -945,6 +1023,54 @@
+   lx_shared_spin_lock(&boundary_lock); sync_p2p_coex_locked(); *out = p2p_coex; lx_shared_spin_unlock(&boundary_lock);
+ }
+ struct nw_roc_engine *nw_mainline_p2p_roc(void) { return &p2p_roc; }
+-int nw_mainline_pending(void) { return nw_mainline_tx_pending() || nw_awdl_bridge_pending(); }
++int nw_wifi_sta_ps_set(int mode) {
++  int tmo = 100;
++  if (mode == 0) {
++    lx_shared_spin_lock(&boundary_lock);
++    sta_ps_tripped = false;
++    sta_ps_want = 0;
++    sta_ps_dirty = true;
++    lx_shared_spin_unlock(&boundary_lock);
++    return 0;
++  }
++  if (mode == 1) {
++    tmo = 100;
++  } else if (mode >= 25 && mode <= 1000) {
++    tmo = mode;
++  } else {
++    return -EINVAL;
++  }
++  lx_shared_spin_lock(&boundary_lock);
++  sta_ps_tripped = false;
++  sta_ps_errs = 0;
++  sta_ps_disc_in_win = 0;
++  sta_ps_disc_win_ms = 0;
++  sta_ps_want = mode;
++  sta_ps_timeout_ms = tmo;
++  sta_ps_dirty = true;
++  lx_shared_spin_unlock(&boundary_lock);
++  return 0;
++}
++int nw_wifi_sta_ps_get(void) {
++  int v;
++  lx_shared_spin_lock(&boundary_lock);
++  v = sta_ps_want;
++  lx_shared_spin_unlock(&boundary_lock);
++  return v;
++}
++void nw_wifi_sta_ps_stats_get(struct nw_sta_ps_stats *out) {
++  if (!out) return;
++  lx_shared_spin_lock(&boundary_lock);
++  out->want       = sta_ps_want;
++  out->applied    = sta_ps_applied;
++  out->timeout_ms = sta_ps_timeout_ms;
++  out->last_rc    = sta_ps_last_rc;
++  out->applies    = sta_ps_applies;
++  out->errs       = sta_ps_errs;
++  out->trips      = sta_ps_trips;
++  out->unexp_disc = sta_ps_unexp_disc;
++  lx_shared_spin_unlock(&boundary_lock);
++}
++int nw_mainline_pending(void) { return nw_mainline_tx_pending() || nw_awdl_bridge_pending() || READ_ONCE(sta_ps_dirty); }
+ unsigned nw_rx_backlog(void) { return 0; } /* Input is delivered at the NAPI boundary, without another RX queue. */
+ unsigned nw_rx_dropped(void) { return rx_drops; }
