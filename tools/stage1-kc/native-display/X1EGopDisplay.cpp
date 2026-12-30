@@ -2956,17 +2956,17 @@ IOReturn AppleSmartBattery::setProperties(OSObject *properties)
         return kIOReturnNotPrivileged;
 
     const uint32_t value = number->unsigned32BitValue();
-    uint32_t stop = 80u;
-    if (value == 0u) stop = 100u;
-    else if (value >= 50u && value <= 99u) stop = value;
-    const uint32_t resume = stop > 55u ? stop - 5u : 50u;
+    uint32_t stop = 0u;
+    uint32_t resume = 0u;
     char process[32] = {};
     proc_selfname(process, sizeof(process));
 
     if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
     if (!gX1EBattLock) return kIOReturnNoMemory;
     IOLockLock(gX1EBattLock);
-    const IOReturn result = x1eBattSetDesiredLimitLocked(stop, resume);
+    const IOReturn result = x1e_batt_policy::decodeChargeLimitRequest(value, stop, resume)
+        ? x1eBattSetDesiredLimitLocked(stop, resume)
+        : kIOReturnBadArgument;
     x1eBattRecordSetLocked(value, result, process);
     IOLockUnlock(gX1EBattLock);
     IOLog("X1EBattery: setProperties caller=%s ShipChargeLimitData=%u -> %u/%u rc=0x%x\n",
@@ -3012,6 +3012,7 @@ static void x1ePmicStateCb(void *, QcomGlinkChannel *, int up)
         pan->panReplyDeadline = 0;
         pan->panRefreshDeadline = 0;
         pan->ucsi = {};
+        gX1EBattSnap.adapters = {};
         if (up && pan->rxTotal)
             clock_interval_to_deadline(15, NSEC_PER_SEC, &pan->panRestartDeadline);
     }
@@ -3190,6 +3191,11 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
                     tp->ucsi.step = x1e_batt::UcsiSession::Failed;
             } else if (op == x1e_batt::kOpUcsiRead) {
                 tp->ucsi.received(data + 12u, len - 12u);
+                const auto adapters = x1e_batt::buildAdapterTable(tp->ucsi);
+                if (!adapters.equals(gX1EBattSnap.adapters)) {
+                    gX1EBattSnap.adapters = adapters;
+                    x1eBattPublishServicesLocked();
+                }
             }
         }
         return;
@@ -3288,7 +3294,8 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
         uint64_t deadline = 0;
         x1eBattScheduleSeconds(deadline, 30u); // six missed five-second status polls
         x1eBattObserveRateLocked(changedSource, deadline);
-        gX1EBattSnap.limitHeld = ext && pct >= static_cast<int>(gX1EBattSnap.appliedStop) && !chg && !disch;
+        gX1EBattSnap.limitHeld = ext && gX1EBattSnap.appliedStop < 100u &&
+                                 pct >= static_cast<int>(gX1EBattSnap.appliedStop) && !chg && !disch;
         gX1EBattNeedStatus = false;
         x1eBattScheduleSeconds(gX1EBattNextStatus, 5u);
         publish = true;
@@ -3306,6 +3313,7 @@ static void x1ePmicRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint3
         gX1EBattSnap.appliedStop = gX1EBattSnap.desiredStop;
         gX1EBattSnap.appliedResume = gX1EBattSnap.desiredResume;
         gX1EBattSnap.limitPending = false;
+        if (gX1EBattSnap.appliedStop >= 100u) gX1EBattSnap.limitHeld = false;
         gX1EBattSnap.limitAckCount++;
         gX1EBattNeedLimit = false;
         x1eBattScheduleSeconds(gX1EBattNextLimit, 600u);
@@ -3335,6 +3343,14 @@ static void x1eBattPublishIoreg()
         gX1EBattSnap.limitPending ? 1 : 0, gX1EBattSnap.limitHeld ? 1 : 0,
         gX1EBattSnap.chgSource, gX1EBattSnap.batState, gX1EBattSnap.powerState,
         gX1EBattSnap.rxCount, gX1EBattSnap.infoRxCount, gX1EBattSnap.statusRxCount, gX1EBattSnap.timeRxCount);
+    if (gX1EBattSnap.adapters.count > 0u) {
+        const uint8_t bi = gX1EBattSnap.adapters.bestIndex < gX1EBattSnap.adapters.count
+            ? gX1EBattSnap.adapters.bestIndex : 0u;
+        const auto &a = gX1EBattSnap.adapters.entries[bi];
+        const size_t n = strlen(buf);
+        snprintf(buf + n, sizeof(buf) - n, " pd=%uW(%umV/%umA,p%u,n=%u)",
+                 a.watts, a.voltageMv, a.currentMa, a.portIndex, gX1EBattSnap.adapters.count);
+    }
     gX1EDisplay->setProperty("X1EBattery", buf);
 
     char gbuf[384];
@@ -4359,23 +4375,23 @@ static void x1eInvalidateTypecSnapshotsForPower()
 static int x1eTypecStatusSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char out[768];
+    char out[1024];
     auto *tp = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE);
     if (!tp) {
         snprintf(out, sizeof(out), "en=%d pmic=%d idle",
                  __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_RELAXED), gX1EPmicUp ? 1 : 0);
     } else {
         snprintf(out, sizeof(out),
-            "en=%d pmic=%d sent=%d rx=%u op=0x%x ack=%u p0(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p1(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p2(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) ucsi(st=%u,v=%d,ver=0x%x,cci=0x%x,len=%u,n=%u,nc=%u,attr=0x%x,c1[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c2[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x],c3[%d:pf=%x,pt=%u,sv=%04x/%04x,mid=%08x])",
+            "en=%d pmic=%d sent=%d rx=%u op=0x%x ack=%u p0(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p1(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) p2(v=%d,o=%u,m=%u,pin=%u,hpd=%d,svid=0x%x,ext=0x%02x) ucsi(st=%u,v=%d,ver=0x%x,cci=0x%x,len=%u,n=%u,nc=%u,attr=0x%x,opt=0x%x,pq=%u/%u,c1[%d:pf=%x,pt=%u,pm=%u,pd=%u,rdo=0x%08x,%umV/%umA/%uW,np=%u,sv=%04x/%04x,mid=%08x],c2[%d:pf=%x,pt=%u,pm=%u,pd=%u,rdo=0x%08x,%umV/%umA/%uW,np=%u,sv=%04x/%04x,mid=%08x],c3[%d:pf=%x,pt=%u,pm=%u,pd=%u,rdo=0x%08x,%umV/%umA/%uW,np=%u,sv=%04x/%04x,mid=%08x])",
             __atomic_load_n(&gX1ETypecPanEnable, __ATOMIC_RELAXED), gX1EPmicUp ? 1 : 0,
             tp->enableSent ? 1 : 0, tp->rxTotal, tp->lastOpcode, tp->acksSent,
             tp->ports[0].valid ? 1 : 0, tp->ports[0].orientation, tp->ports[0].mux, tp->ports[0].pinAssign, tp->ports[0].hpd ? 1 : 0, tp->ports[0].svid, tp->ports[0].extByte,
             tp->ports[1].valid ? 1 : 0, tp->ports[1].orientation, tp->ports[1].mux, tp->ports[1].pinAssign, tp->ports[1].hpd ? 1 : 0, tp->ports[1].svid, tp->ports[1].extByte,
             tp->ports[2].valid ? 1 : 0, tp->ports[2].orientation, tp->ports[2].mux, tp->ports[2].pinAssign, tp->ports[2].hpd ? 1 : 0, tp->ports[2].svid, tp->ports[2].extByte,
-            tp->ucsi.step, tp->ucsi.version ? 1 : 0, tp->ucsi.version, tp->ucsi.cci, tp->ucsi.rxLen, tp->ucsi.notifies, tp->ucsi.numConn, tp->ucsi.capAttr,
-            tp->ucsi.conn[0].connected ? 1 : 0, tp->ucsi.conn[0].partnerFlags, tp->ucsi.conn[0].partnerType, tp->ucsi.conn[0].altSvid[0], tp->ucsi.conn[0].altSvid[1], tp->ucsi.conn[0].altMid[0],
-            tp->ucsi.conn[1].connected ? 1 : 0, tp->ucsi.conn[1].partnerFlags, tp->ucsi.conn[1].partnerType, tp->ucsi.conn[1].altSvid[0], tp->ucsi.conn[1].altSvid[1], tp->ucsi.conn[1].altMid[0],
-            tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0]);
+            tp->ucsi.step, tp->ucsi.version ? 1 : 0, tp->ucsi.version, tp->ucsi.cci, tp->ucsi.rxLen, tp->ucsi.notifies, tp->ucsi.numConn, tp->ucsi.capAttr, tp->ucsi.capOptFeatures, tp->ucsi.pdoQueries, tp->ucsi.pdoErrors,
+            tp->ucsi.conn[0].connected ? 1 : 0, tp->ucsi.conn[0].partnerFlags, tp->ucsi.conn[0].partnerType, tp->ucsi.conn[0].pwrOpMode, tp->ucsi.conn[0].pwrDir, tp->ucsi.conn[0].rdo, tp->ucsi.conn[0].power.voltageMv, tp->ucsi.conn[0].power.currentMa, tp->ucsi.conn[0].power.watts, tp->ucsi.conn[0].srcPdoCount, tp->ucsi.conn[0].altSvid[0], tp->ucsi.conn[0].altSvid[1], tp->ucsi.conn[0].altMid[0],
+            tp->ucsi.conn[1].connected ? 1 : 0, tp->ucsi.conn[1].partnerFlags, tp->ucsi.conn[1].partnerType, tp->ucsi.conn[1].pwrOpMode, tp->ucsi.conn[1].pwrDir, tp->ucsi.conn[1].rdo, tp->ucsi.conn[1].power.voltageMv, tp->ucsi.conn[1].power.currentMa, tp->ucsi.conn[1].power.watts, tp->ucsi.conn[1].srcPdoCount, tp->ucsi.conn[1].altSvid[0], tp->ucsi.conn[1].altSvid[1], tp->ucsi.conn[1].altMid[0],
+            tp->ucsi.conn[2].connected ? 1 : 0, tp->ucsi.conn[2].partnerFlags, tp->ucsi.conn[2].partnerType, tp->ucsi.conn[2].pwrOpMode, tp->ucsi.conn[2].pwrDir, tp->ucsi.conn[2].rdo, tp->ucsi.conn[2].power.voltageMv, tp->ucsi.conn[2].power.currentMa, tp->ucsi.conn[2].power.watts, tp->ucsi.conn[2].srcPdoCount, tp->ucsi.conn[2].altSvid[0], tp->ucsi.conn[2].altSvid[1], tp->ucsi.conn[2].altMid[0]);
     }
 #if X1E_USB4_HANDOFF
     if (gX1EBattLock && gX1EDpConnectors.reserved) {
@@ -4446,13 +4462,22 @@ static int x1eTypecPanSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
             gTypecSnapshots.invalidateAll();
 #endif
         __atomic_store_n(&gX1ETypecPanEnable, val, __ATOMIC_RELEASE);
+        if (lock && val < 3 && gX1EBattSnap.adapters.count > 0u) {
+            gX1EBattSnap.adapters = {};
+            x1eBattPublishServicesLocked();
+        }
         if (val && lock) {
             gX1EUcsiDeferred = false;
             if (auto *pan = __atomic_load_n(&gX1ETypecPan, __ATOMIC_ACQUIRE)) {
                 pan->panRefreshDeadline = 0;
                 if (val >= 2 && (pan->ucsi.step == x1e_batt::UcsiSession::Failed ||
-                    (pan->ucsi.step == x1e_batt::UcsiSession::Version && !pan->ucsi.reading)))
+                    (pan->ucsi.step == x1e_batt::UcsiSession::Version && !pan->ucsi.reading))) {
                     pan->ucsi = {};
+                    if (gX1EBattSnap.adapters.count > 0u) {
+                        gX1EBattSnap.adapters = {};
+                        x1eBattPublishServicesLocked();
+                    }
+                }
             }
         }
         if (lock) IOLockUnlock(lock);

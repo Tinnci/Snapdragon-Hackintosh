@@ -249,6 +249,7 @@ struct BattSnapshot {
     uint32_t limitAckCount;
     bool limitPending;
     bool limitHeld;
+    UcsiAdapterTable adapters;
 };
 
 static inline uint32_t capacityMah(uint32_t value, uint32_t powerUnit)
@@ -407,25 +408,37 @@ public:
         }
         if (s.external) {
             setAdapterInfo(0);
-            setNum("BestAdapterIndex", 0);
-            setNum("ChargerCount", 1);
-            OSDictionary *adapterDetails = OSDictionary::withCapacity(12);
-            if (adapterDetails) {
-                const bool wireless = (s.chgSource == 3u);
-                x1e_batt::dictionarySetNumber(adapterDetails, "AdapterID", 0x1001);
-                x1e_batt::dictionarySetNumber(adapterDetails, "FamilyCode", static_cast<int64_t>(static_cast<int32_t>(0xe000400aU)), 64u);
-                x1e_batt::dictionarySetNumber(adapterDetails, "Watts", 65);
-                x1e_batt::dictionarySetNumber(adapterDetails, "AdapterVoltage", 20000);
-                x1e_batt::dictionarySetNumber(adapterDetails, "Current", 3250);
-                x1e_batt::dictionarySetNumber(adapterDetails, "AdapterPowerTier", 2);
-                x1e_batt::dictionarySetBool(adapterDetails, "IsWireless", wireless);
-                x1e_batt::dictionarySetString(adapterDetails, "Description", wireless ? "wireless charger" : "pd charger");
-                x1e_batt::dictionarySetString(adapterDetails, "Name", "65W USB-C Power Adapter");
-                x1e_batt::dictionarySetString(adapterDetails, "Manufacturer", "Lenovo");
-                setDictionary("AdapterDetails", adapterDetails);
-                OSArray *rawAdapters = OSArray::withCapacity(1);
+            const bool wireless = (s.chgSource == 3u);
+            if (!wireless && s.adapters.count > 0u) {
+                const uint8_t bestIdx = s.adapters.bestIndex < s.adapters.count ? s.adapters.bestIndex : 0u;
+                setNum("BestAdapterIndex", bestIdx);
+                setNum("ChargerCount", s.adapters.count);
+                OSArray *rawAdapters = OSArray::withCapacity(s.adapters.count);
+                for (uint8_t i = 0u; i < s.adapters.count && i < x1e_batt::kUcsiMaxPorts; ++i) {
+                    const auto &a = s.adapters.entries[i];
+                    OSDictionary *adapterDetails = OSDictionary::withCapacity(12);
+                    if (!adapterDetails) continue;
+                    char nameBuf[48];
+                    if (a.watts > 0u) {
+                        snprintf(nameBuf, sizeof(nameBuf), "%uW USB-C Power Adapter", a.watts);
+                    } else {
+                        snprintf(nameBuf, sizeof(nameBuf), "USB-C Power Adapter");
+                    }
+                    x1e_batt::dictionarySetNumber(adapterDetails, "AdapterID", 0x1001u + a.portIndex);
+                    x1e_batt::dictionarySetNumber(adapterDetails, "FamilyCode", static_cast<int64_t>(static_cast<int32_t>(0xe000400aU)), 64u);
+                    x1e_batt::dictionarySetNumber(adapterDetails, "Watts", a.watts);
+                    x1e_batt::dictionarySetNumber(adapterDetails, "AdapterVoltage", a.voltageMv);
+                    x1e_batt::dictionarySetNumber(adapterDetails, "Current", a.currentMa);
+                    x1e_batt::dictionarySetNumber(adapterDetails, "AdapterPowerTier", a.powerTier);
+                    x1e_batt::dictionarySetBool(adapterDetails, "IsWireless", false);
+                    x1e_batt::dictionarySetString(adapterDetails, "Description", a.isPd ? "pd charger" : "usb-c charger");
+                    x1e_batt::dictionarySetString(adapterDetails, "Name", nameBuf);
+                    x1e_batt::dictionarySetString(adapterDetails, "Manufacturer", a.isPd ? "USB-C PD" : "USB-C");
+                    if (i == bestIdx) setDictionary("AdapterDetails", adapterDetails);
+                    if (rawAdapters) rawAdapters->setObject(adapterDetails);
+                    adapterDetails->release();
+                }
                 if (rawAdapters) {
-                    rawAdapters->setObject(adapterDetails);
                     const OSSymbol *sym = OSSymbol::withCString("AppleRawAdapterDetails");
                     if (sym) {
                         setPSProperty(sym, rawAdapters);
@@ -433,7 +446,34 @@ public:
                     }
                     rawAdapters->release();
                 }
-                adapterDetails->release();
+            } else {
+                setNum("BestAdapterIndex", 0);
+                setNum("ChargerCount", 1);
+                OSDictionary *adapterDetails = OSDictionary::withCapacity(12);
+                if (adapterDetails) {
+                    x1e_batt::dictionarySetNumber(adapterDetails, "AdapterID", 0x1001);
+                    x1e_batt::dictionarySetNumber(adapterDetails, "FamilyCode", static_cast<int64_t>(static_cast<int32_t>(0xe000400aU)), 64u);
+                    x1e_batt::dictionarySetNumber(adapterDetails, "Watts", 65);
+                    x1e_batt::dictionarySetNumber(adapterDetails, "AdapterVoltage", 20000);
+                    x1e_batt::dictionarySetNumber(adapterDetails, "Current", 3250);
+                    x1e_batt::dictionarySetNumber(adapterDetails, "AdapterPowerTier", 2);
+                    x1e_batt::dictionarySetBool(adapterDetails, "IsWireless", wireless);
+                    x1e_batt::dictionarySetString(adapterDetails, "Description", wireless ? "wireless charger" : "pd charger");
+                    x1e_batt::dictionarySetString(adapterDetails, "Name", "65W USB-C Power Adapter");
+                    x1e_batt::dictionarySetString(adapterDetails, "Manufacturer", "Lenovo");
+                    setDictionary("AdapterDetails", adapterDetails);
+                    OSArray *rawAdapters = OSArray::withCapacity(1);
+                    if (rawAdapters) {
+                        rawAdapters->setObject(adapterDetails);
+                        const OSSymbol *sym = OSSymbol::withCString("AppleRawAdapterDetails");
+                        if (sym) {
+                            setPSProperty(sym, rawAdapters);
+                            OSSafeReleaseNULL(sym);
+                        }
+                        rawAdapters->release();
+                    }
+                    adapterDetails->release();
+                }
             }
         } else {
             setNum("ChargerCount", 0);

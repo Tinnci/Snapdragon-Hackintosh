@@ -205,12 +205,38 @@ static void testTimeFreshness()
     CHECK(computeEstimate(in, state).ttfSec == 101u);
 }
 
+static void testChargeLimitDecode()
+{
+    uint32_t stop = 0u, resume = 0u;
+
+    // Both 0 and 100 must disable the charge cap (regression for 100 -> 80 deadlock).
+    CHECK(decodeChargeLimitRequest(0u, stop, resume) && stop == 100u && resume == 95u);
+    CHECK(decodeChargeLimitRequest(100u, stop, resume) && stop == 100u && resume == 95u);
+
+    // Normal 55..99 limits keep a 5% hysteresis band.
+    CHECK(decodeChargeLimitRequest(80u, stop, resume) && stop == 80u && resume == 75u);
+    CHECK(decodeChargeLimitRequest(99u, stop, resume) && stop == 99u && resume == 94u);
+    CHECK(decodeChargeLimitRequest(55u, stop, resume) && stop == 55u && resume == 50u);
+
+    // 50..54 clamp cleanly to the 55/50 firmware floor.
+    CHECK(decodeChargeLimitRequest(50u, stop, resume) && stop == 55u && resume == 50u);
+    CHECK(decodeChargeLimitRequest(54u, stop, resume) && stop == 55u && resume == 50u);
+
+    // Invalid values must be rejected instead of silently capping at 80%.
+    for (uint32_t bad : {1u, 49u, 101u, 255u, 0xFFFFFFFFu}) {
+        stop = 77u;
+        resume = 72u;
+        CHECK(!decodeChargeLimitRequest(bad, stop, resume));
+    }
+}
+
 int main()
 {
     testDecodeRate();
     testEstimatorEmaAndJumps();
     testTimeEstimates();
     testTimeFreshness();
+    testChargeLimitDecode();
     if (gFailures) {
         std::fprintf(stderr, "%d failure(s)\n", gFailures);
         return 1;

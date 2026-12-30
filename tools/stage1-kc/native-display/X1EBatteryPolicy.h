@@ -202,4 +202,23 @@ static inline Estimate computeEstimate(const Inputs &in, const TimeState &state)
     return out;
 }
 
+// Decode AppleSmartBattery::setProperties("ShipChargeLimitData", value).
+// Both 0 and 100 disable any charge cap (100/95). Values 55..99 select stop=value,
+// resume=value-5; values 50..54 clamp to the firmware floor (55/50). Out-of-range
+// values (1..49 or >100) are rejected rather than silently capping at 80%.
+static inline bool decodeChargeLimitRequest(uint32_t value, uint32_t &stopOut, uint32_t &resumeOut)
+{
+    if (value == 0u || value == 100u) {
+        stopOut = 100u;
+        resumeOut = 95u;
+        return true;
+    }
+    if (value >= 50u && value <= 99u) {
+        stopOut = value < 55u ? 55u : value;
+        resumeOut = stopOut > 55u ? stopOut - 5u : 50u;
+        return true;
+    }
+    return false;
+}
+
 } // namespace x1e_batt_policy
