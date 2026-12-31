@@ -2344,7 +2344,7 @@ static int x1ePowerProfileSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
     x1eWakeCpuGovAsync();
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_power_profile, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0, x1ePowerProfileSysctl, "I",
                   "X1E power profile (0=auto AC/Batt, 1=perf, 2=efficiency, 3=low-power)");
 

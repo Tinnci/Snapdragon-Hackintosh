@@ -2171,7 +2171,7 @@ static int x1eGpuSlumberMsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, 
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_slumber_ms,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuSlumberMsSysctl, "I",
                   "X1E GMU Slumber idle threshold ms (0=auto profile, 100..10000)");
@@ -2191,7 +2191,7 @@ static int x1eGpuPerfLogSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, st
 }
 
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_gpu_perf_log,
-                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+                  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
                   nullptr, 0,
                   x1eGpuPerfLogSysctl, "I",
                   "X1E periodic 5s GPU perf IOLog emission (0=quiet, 1=on)");
