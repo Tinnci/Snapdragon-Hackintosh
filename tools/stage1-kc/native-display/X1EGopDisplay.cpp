@@ -1166,7 +1166,7 @@ static int x1eDpuFp16HwSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
     __atomic_store_n(&gX1EDpuFp16Hw, value, __ATOMIC_RELEASE);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_fp16_hw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dpu_fp16_hw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eDpuFp16HwSysctl, "I",
             "X1E DPU 9.2 zero-copy FP16 (RGhA) scanout (0=CPU LUT->AR30 [default], 1=HW ABGR16F, 2=HW XBGR16F opaque)");
 static volatile int gX1EEdrGamma = x1e_fp16_csc::kDefaultGammaMode;
@@ -1183,7 +1183,7 @@ static int x1eEdrGammaSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, stru
     __atomic_store_n(&gX1EEdrGamma, value, __ATOMIC_RELEASE);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edr_gamma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edr_gamma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eEdrGammaSysctl, "I",
             "X1E EDR SwapSetDisplayEdr transfer gamma x100 (0=bypass, 100=linear, 220=gamma 2.2 [default])");
 static volatile int gX1EEdrSample = 0;
@@ -1201,7 +1201,7 @@ static int x1eEdrSampleSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, str
     __atomic_store_n(&gX1EEdrSample, value, __ATOMIC_RELEASE);
     return 0;
 }
-SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edr_sample, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_edr_sample, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, x1eEdrSampleSysctl, "I",
             "X1E one-shot RGhA FP16 pixel-range sampler (write 1 to sample next HW FP16 flip)");
 static volatile int gX1EDpu10BitTest = 0;
